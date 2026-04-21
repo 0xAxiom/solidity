@@ -79,6 +79,8 @@ set(libsolidity_sources
     libsolidity/ASTJSONTest.h
     libsolidity/ErrorCheck.cpp
     libsolidity/ErrorCheck.h
+    libsolidity/EthdebugTest.cpp
+    libsolidity/EthdebugTest.h
     libsolidity/FunctionDependencyGraphTest.cpp
     libsolidity/FunctionDependencyGraphTest.h
     libsolidity/GasCosts.cpp
@@ -100,6 +102,8 @@ set(libsolidity_sources
     libsolidity/SemVerMatcher.cpp
     libsolidity/SMTCheckerTest.cpp
     libsolidity/SMTCheckerTest.h
+    libsolidity/StandardJSONTest.cpp
+    libsolidity/StandardJSONTest.h
     libsolidity/SolidityCompiler.cpp
     libsolidity/SolidityEndToEndTest.cpp
     libsolidity/SolidityExecutionFramework.cpp
