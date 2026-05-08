@@ -95,6 +95,7 @@ class CodeTransform
 public:
 	static void run(
 		AbstractAssembly& _assembly,
+		ControlFlowGraphs& _controlFlowGraphs,
 		ControlFlowGraphsLiveness const& _liveness,
 		BuiltinContext& _builtinContext
 	);

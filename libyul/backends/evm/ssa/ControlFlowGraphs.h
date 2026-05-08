@@ -76,6 +76,18 @@ struct ControlFlowGraphs
 	/// - set: every MemoryGuard Inst lowers to a `pushN <value>` of this constant
 	std::optional<u256> memoryGuard{};
 
+	/// The original memoryguard literal, captured before any spill-related bump. Codegen
+	/// uses this as the base address when computing per-CFG spill slot addresses, so the
+	/// reserved spill region lives directly below the post-bump `memoryGuard`.
+	/// Empty when `memoryGuard` itself is empty (no spilling possible).
+	std::optional<u256> originalMemoryGuard{};
+
+	/// Per-CFG (FunctionGraphID-indexed) base offset within the spill region — the number of
+	/// 32-byte slots before this CFG's slots. Absolute spill address for slot `s` of CFG `i`:
+	/// `*originalMemoryGuard + 32 * (spillBases[i] + s)`. Populated alongside the memoryGuard
+	/// bump; empty when no CFG spills.
+	std::vector<std::uint32_t> spillBases{};
+
 	std::vector<std::unique_ptr<SSACFG>> functionGraphs{};
 };
 

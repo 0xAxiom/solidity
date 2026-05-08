@@ -44,33 +44,69 @@ void assertLayoutCompatibility(StackData const& _layout1, StackData const& _layo
 void CodeTransform::run
 (
 	AbstractAssembly& _assembly,
+	ControlFlowGraphs& _controlFlowGraphs,
 	ControlFlowGraphsLiveness const& _controlFlowLiveness,
 	BuiltinContext& _builtinContext
 )
 {
 	yulAssert(!_controlFlowLiveness.cfgLiveness.empty());
-	ControlFlowGraphs const& controlFlowGraphs = _controlFlowLiveness.controlFlowGraphs.get();
-	yulAssert(controlFlowGraphs.functionGraphs.size() == _controlFlowLiveness.cfgLiveness.size());
-	FunctionLabels const functionLabels = registerFunctionLabels(_assembly, controlFlowGraphs);
+	yulAssert(&_controlFlowLiveness.controlFlowGraphs.get() == &_controlFlowGraphs);
+	yulAssert(_controlFlowGraphs.functionGraphs.size() == _controlFlowLiveness.cfgLiveness.size());
+	FunctionLabels const functionLabels = registerFunctionLabels(_assembly, _controlFlowGraphs);
 
-	for (std::size_t functionIndex = 0; functionIndex < controlFlowGraphs.functionGraphs.size(); ++functionIndex)
+	// Pass 1: produce a stack layout for every CFG. Each layout's spillSet records the values
+	// the layout decided to spill to memory.
+	std::vector<CallSites> callSitesPerCFG;
+	std::vector<SSACFGStackLayout> layouts;
+	callSitesPerCFG.reserve(_controlFlowGraphs.functionGraphs.size());
+	layouts.reserve(_controlFlowGraphs.functionGraphs.size());
+	for (std::size_t functionIndex = 0; functionIndex < _controlFlowGraphs.functionGraphs.size(); ++functionIndex)
 	{
-		std::unique_ptr<SSACFG> const& functionGraphPtr = controlFlowGraphs.functionGraphs[functionIndex];
+		std::unique_ptr<SSACFG> const& functionGraphPtr = _controlFlowGraphs.functionGraphs[functionIndex];
 		yulAssert(functionGraphPtr);
 		SSACFG const& cfg = *functionGraphPtr;
-		auto const callSites = gatherCallSites(cfg);
 		auto const& liveness = _controlFlowLiveness.cfgLiveness[functionIndex];
 		yulAssert(liveness);
 		auto const graphID = static_cast<ControlFlowGraphs::FunctionGraphID>(functionIndex);
-		auto const& stackLayout = StackLayoutGenerator::generate(*liveness, callSites, graphID);
+		callSitesPerCFG.push_back(gatherCallSites(cfg));
+		layouts.push_back(StackLayoutGenerator::generate(*liveness, callSitesPerCFG.back(), graphID));
+	}
+
+	// Reserve spill region: capture the original memoryguard, accumulate per-CFG bases, bump
+	// `memoryGuard` once. Every existing `MemoryGuard` Inst already reads the bumped value via
+	// `*m_controlFlow.memoryGuard`; codegen uses `originalMemoryGuard` for spill addresses.
+	{
+		std::uint32_t cumulative = 0;
+		_controlFlowGraphs.spillBases.assign(layouts.size(), 0);
+		for (std::size_t i = 0; i < layouts.size(); ++i)
+		{
+			_controlFlowGraphs.spillBases[i] = cumulative;
+			cumulative += static_cast<std::uint32_t>(layouts[i].spillSet.numSpilled());
+		}
+		if (cumulative > 0)
+		{
+			yulAssert(
+				_controlFlowGraphs.memoryGuard.has_value(),
+				"Spilling requires a memoryguard boundary, but none is set for this subobject."
+			);
+			_controlFlowGraphs.originalMemoryGuard = _controlFlowGraphs.memoryGuard;
+			*_controlFlowGraphs.memoryGuard += u256(cumulative) * 32;
+		}
+	}
+
+	// Pass 2: codegen using the laid-out stacks and the (possibly bumped) memoryguard.
+	for (std::size_t functionIndex = 0; functionIndex < _controlFlowGraphs.functionGraphs.size(); ++functionIndex)
+	{
+		SSACFG const& cfg = *_controlFlowGraphs.functionGraphs[functionIndex];
+		auto const graphID = static_cast<ControlFlowGraphs::FunctionGraphID>(functionIndex);
 		CodeTransform transform(
 			_assembly,
 			_builtinContext,
-			controlFlowGraphs,
+			_controlFlowGraphs,
 			functionLabels,
-			callSites,
+			callSitesPerCFG[functionIndex],
 			cfg,
-			stackLayout,
+			layouts[functionIndex],
 			graphID
 		);
 		transform(cfg.entry);
