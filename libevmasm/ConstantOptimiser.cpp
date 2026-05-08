@@ -36,9 +36,8 @@ unsigned ConstantOptimisationMethod::optimiseConstants(
 {
 	// TODO: design the optimiser in a way this is not needed
 	unsigned optimisations = 0;
-	for (auto& codeSection: _assembly.codeSections())
 	{
-		AssemblyItems& _items = codeSection.items;
+		AssemblyItems& _items = _assembly.items();
 
 		std::map<AssemblyItem, size_t> pushes;
 		for (AssemblyItem const& item: _items)
