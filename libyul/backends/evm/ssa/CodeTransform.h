@@ -21,10 +21,13 @@
 #include <libyul/backends/evm/ssa/PhiInverse.h>
 #include <libyul/backends/evm/ssa/Stack.h>
 #include <libyul/backends/evm/ssa/StackLayout.h>
+#include <libyul/backends/evm/ssa/StackToMemorySpilling.h>
 
 #include <libyul/backends/evm/AbstractAssembly.h>
 
 #include <libevmasm/Instruction.h>
+
+#include <libsolutil/Numeric.h>
 
 namespace solidity::yul
 {
@@ -52,9 +55,18 @@ struct AssemblyCallbacks
 		case StackSlot::Kind::Value:
 		{
 			auto const id = _slot.value();
-			yulAssert(cfg->isLiteral(id), fmt::format("Tried bringing up non-const {}", id));
-			assembly->appendConstant(cfg->literalPayload(id));
-			return;
+			if (cfg->isLiteral(id))
+			{
+				assembly->appendConstant(cfg->literalPayload(id));
+				return;
+			}
+			if (spilledVariables && spilledVariables->isSpilled(id))
+			{
+				assembly->appendConstant(spillBaseAddress + u256(32) * spilledVariables->slot(id));
+				assembly->appendInstruction(evmasm::Instruction::MLOAD);
+				return;
+			}
+			yulAssert(false, fmt::format("Tried bringing up non-spilled non-const {}", id));
 		}
 		case StackSlot::Kind::Junk:
 		{
@@ -87,6 +99,12 @@ struct AssemblyCallbacks
 	AbstractAssembly* assembly{};
 	CallSites const* callSites{};
 	std::map<InstId, AbstractAssembly::LabelID> const* returnLabels{};
+	/// Spill set decided at layout time. nullptr when this CFG has no spilling.
+	SpilledVariables const* spilledVariables{};
+	/// Absolute byte address of the first spill slot for this CFG (i.e. the slot at index 0).
+	/// Equal to `*controlFlowGraphs.originalMemoryGuard + 32 * spillBases[graphID]`.
+	/// Slot `s` lives at `spillBaseAddress + 32 * s`. Zero when this CFG has no spilling.
+	u256 spillBaseAddress{};
 };
 static_assert(StackManipulationCallbackConcept<AssemblyCallbacks>);
 

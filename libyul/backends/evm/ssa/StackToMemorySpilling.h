@@ -43,6 +43,13 @@ public:
 		return m_spillSet.contains(_valueId);
 	}
 
+	std::uint32_t slot(InstId const _valueId) const
+	{
+		auto const it = m_spillSet.find(_valueId);
+		yulAssert(it != m_spillSet.end(), fmt::format("not spilled: {}", _valueId));
+		return it->second;
+	}
+
 	std::size_t numSpilled() const
 	{
 		return m_spillSet.size();

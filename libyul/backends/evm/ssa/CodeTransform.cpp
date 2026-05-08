@@ -175,7 +175,11 @@ CodeTransform::CodeTransform(
 		.cfg = &_cfg,
 		.assembly = &_assembly,
 		.callSites = &_callSites,
-		.returnLabels = &m_returnLabels
+		.returnLabels = &m_returnLabels,
+		.spilledVariables = _stackLayout.spillSet.numSpilled() > 0 ? &_stackLayout.spillSet : nullptr,
+		.spillBaseAddress = _stackLayout.spillSet.numSpilled() > 0
+			? *_controlFlow.originalMemoryGuard + u256(32) * _controlFlow.spillBases[_graphID]
+			: u256(0)
 	},
 	m_stackData([&]
 	{
@@ -228,7 +232,9 @@ void CodeTransform::operator()(SSACFG::BlockId const _blockId)
 	// Shuffle to the block's exit layout before dispatching the exit.
 	// This ensures the condition is on top for ConditionalJump, phi pre-images are
 	// in the right positions for jumps, and return values are accessible for FunctionReturn.
-	auto const shuffleResult = StackShuffler<AssemblyCallbacks>::shuffle(m_stack, blockLayout->exitIn);
+	auto const shuffleResult = StackShuffler<AssemblyCallbacks>::shuffle(
+		m_stack, blockLayout->exitIn, m_assemblyCallbacks.spilledVariables
+	);
 	yulAssert(shuffleResult.status == StackShufflerResult::Status::Admissible);
 
 	// handle the block exit
@@ -254,7 +260,9 @@ void CodeTransform::operator()(InstId _instId, StackData const& _operationInputL
 
 	// prepare stack for operation
 	{
-		auto const shuffleResult = StackShuffler<AssemblyCallbacks>::shuffle(m_stack, _operationInputLayout);
+		auto const shuffleResult = StackShuffler<AssemblyCallbacks>::shuffle(
+			m_stack, _operationInputLayout, m_assemblyCallbacks.spilledVariables
+		);
 		yulAssert(shuffleResult.status == StackShufflerResult::Status::Admissible);
 	}
 
@@ -354,6 +362,29 @@ void CodeTransform::operator()(InstId _instId, StackData const& _operationInputL
 	auto const numOutputs = m_cfg.numReturnsOf(_instId);
 	for (InstId const id: m_cfg.outputsOf(_instId))
 		m_stack.push<false>(StackSlot::makeValue(m_cfg, id));
+
+	// For each output the layout decided to spill, emit DUP+PUSH(addr)+MSTORE: write a copy to
+	// the reserved memory slot while leaving the original on stack (subsequent shuffles can pop
+	// it and bring it back via MLOAD when needed). Net stack delta per spilled output: +0.
+	if (m_assemblyCallbacks.spilledVariables)
+	{
+		std::size_t outputIndex = 0;
+		for (InstId const outputId: m_cfg.outputsOf(_instId))
+		{
+			if (m_assemblyCallbacks.spilledVariables->isSpilled(outputId))
+			{
+				std::size_t const dupDepth = numOutputs - outputIndex;
+				yulAssert(dupDepth >= 1 && dupDepth <= 16, "Spilled output beyond DUP range.");
+				m_assembly.appendInstruction(evmasm::dupInstruction(static_cast<unsigned>(dupDepth)));
+				m_assembly.appendConstant(
+					m_assemblyCallbacks.spillBaseAddress
+					+ u256(32) * m_assemblyCallbacks.spilledVariables->slot(outputId)
+				);
+				m_assembly.appendInstruction(evmasm::Instruction::MSTORE);
+			}
+			++outputIndex;
+		}
+	}
 
 	yulAssert(m_stack.size() == baseHeight + numOutputs);
 	for (auto const& [stackEntry, output]: ranges::views::zip(
@@ -479,7 +510,9 @@ void CodeTransform::prepareBlockExitStack(StackData const& _target, PhiInverse c
 	auto const pulledBackTarget = stackPreImage(m_cfg, _target, _phiInverse);
 	// shuffle to target
 	{
-		auto const shuffleResult = StackShuffler<AssemblyCallbacks>::shuffle(m_stack, pulledBackTarget);
+		auto const shuffleResult = StackShuffler<AssemblyCallbacks>::shuffle(
+			m_stack, pulledBackTarget, m_assemblyCallbacks.spilledVariables
+		);
 		yulAssert(shuffleResult.status == StackShufflerResult::Status::Admissible);
 	}
 	// check that shuffling was successful
