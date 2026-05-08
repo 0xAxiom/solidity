@@ -298,7 +298,11 @@ private:
 		// if there are no args, we should be done now
 		if (_state.target().args.empty())
 			return {StackShufflerResult::Status::Admissible};
-		yulAssert(_stack.size() == _state.target().size);
+		// fixArgsSlot may return NoAction even when stack is below target size — its push paths
+		// are guarded so that they don't lock in a misaligned prefix. In that case we fall through
+		// to shrinkStack below, which tears down enough of the stack for the rebuild to make
+		// progress on the next iteration.
+		yulAssert(_stack.size() <= _state.target().size);
 
 		// check whether we are done
 		if (_state.admissible())
@@ -451,6 +455,25 @@ private:
 			}
 		}
 		return {ShuffleHelperResult::Status::NoAction};
+	}
+
+	/// Whether the args-region prefix below `_upperBound` is "clean enough" to allow a push at
+	/// `offset = _upperBound`. A push grows the stack by 1, so an offset reachable today becomes
+	/// one slot deeper after; we therefore require every arg slot below that would be *unreachable
+	/// after the push* to already be in position. Reachable post-push misalignments can still be
+	/// fixed by SWAPs.
+	///
+	/// Without this guard, when every reachable slot is spilled and a deep arg slot is misaligned,
+	/// `fixArgsSlot` keeps re-pushing missing args while `shrinkStack`'s teardown branch keeps
+	/// popping them — oscillation. With it, pushes are blocked until the prefix has been torn
+	/// down enough for the rebuild to proceed cleanly.
+	static bool argsPrefixIsClean(Stack<Callback> const& _stack, detail::State const& _state, StackOffset _upperBound)
+	{
+		// post-push depth of offset p is `_stack.size() - p`; out of swap range when > ReachableStackDepth.
+		for (StackOffset p{_state.target().tailSize}; p < _upperBound; ++p.value)
+			if (_stack.size() - p.value > ReachableStackDepth && !_state.isArgsCompatible(p, p))
+				return false;
+		return true;
 	}
 
 	/// Tries to fix a slot in the args section of the stack
@@ -612,19 +635,28 @@ private:
 					auto const sourceDepth = _stack.findSlotDepth(_state.targetArg(targetOffset));
 					if (!sourceDepth)
 					{
-						_stack.push(_state.targetArg(targetOffset));
+						if (argsPrefixIsClean(_stack, _state, targetOffset))
+						{
+							_stack.push(_state.targetArg(targetOffset));
+							return {ShuffleHelperResult::Status::StackModified};
+						}
+						// Prefix is misaligned; fall through to the deepest-arg loop, which is
+						// also guarded and will likewise skip pushing — letting shrinkStack tear
+						// the prefix down.
+					}
+					else
+					{
+						if (!_stack.dupReachable(*sourceDepth))
+							return {ShuffleHelperResult::Status::StackTooDeep, _state.targetArg(targetOffset)};
+						_stack.dup(*sourceDepth);
 						return {ShuffleHelperResult::Status::StackModified};
 					}
-
-					if (!_stack.dupReachable(*sourceDepth))
-						return {ShuffleHelperResult::Status::StackTooDeep, _state.targetArg(targetOffset)};
-					_stack.dup(*sourceDepth);
-					return {ShuffleHelperResult::Status::StackModified};
 				}
 			}
 
 			// if we can't directly produce targetOffset, take the deepest arg that we don't have enough of and dup/push that
 			// First, prioritize duping args that are on the stack over pushing freely-generatable ones
+			bool const canPushAtTop = argsPrefixIsClean(_stack, _state, StackOffset{_stack.size()});
 			for (StackOffset offset{_state.target().tailSize}; offset < _state.target().size; ++offset.value)
 			{
 				Slot const& arg = _state.targetArg(offset);
@@ -647,16 +679,23 @@ private:
 						return {ShuffleHelperResult::Status::StackTooDeep, arg};
 				}
 				yulAssert(_state.slotCanBeLoadedOrPushed(arg));
+				if (!canPushAtTop)
+					continue;
 				_stack.push(arg);
 				return {ShuffleHelperResult::Status::StackModified};
 			}
 
 			// Try to dup the optimal slot based on liveness analysis
 			if (auto slotToDup = selectOptimalSlotToDup(_stack, _state))
+			{
 				_stack.dup(*slotToDup);
-			else
-				// If no suitable slot found, push junk
-				_stack.push(Slot::makeJunk());
+				return {ShuffleHelperResult::Status::StackModified};
+			}
+			// If no suitable slot found, push junk — but only if the prefix below is clean.
+			// Otherwise return NoAction so the outer shuffleStep can run shrinkStack and unwind.
+			if (!canPushAtTop)
+				return {ShuffleHelperResult::Status::NoAction};
+			_stack.push(Slot::makeJunk());
 			return {ShuffleHelperResult::Status::StackModified};
 		}
 
@@ -690,7 +729,13 @@ private:
 						if (result.status == ShuffleHelperResult::Status::StackTooDeep)
 							return result;
 						if (result.status == ShuffleHelperResult::Status::NoAction)
+						{
+							// Push at offset = _stack.size() (top); guard the same way as the
+							// other push paths so we don't lock in a misaligned prefix.
+							if (!argsPrefixIsClean(_stack, _state, StackOffset{_stack.size()}))
+								return {ShuffleHelperResult::Status::NoAction};
 							_stack.push(arg);
+						}
 						return {ShuffleHelperResult::Status::StackModified};
 					}
 				}
@@ -888,6 +933,18 @@ private:
 				return true;
 			}
 
+		}
+
+		// Last-resort teardown: the priority loop above couldn't find a candidate within swap range
+		// (e.g. every reachable slot is in args-position and not freely-generatable from the
+		// shuffler's POV). If the very top is freely-generatable (literal, junk, or spilled), pop
+		// it regardless of args-compatibility. The prefix-clean push guard in fixArgsSlot prevents
+		// re-installing it until the prefix below is clean, so this cannot oscillate; instead the
+		// stack tears down until the misaligned prefix becomes reachable, then rebuilds via push.
+		if (_state.slotCanBeLoadedOrPushed(_stack[stackTop]))
+		{
+			_stack.pop();
+			return true;
 		}
 
 		return false;
