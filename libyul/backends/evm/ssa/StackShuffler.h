@@ -901,7 +901,9 @@ private:
 				bool const isJunk = slot.isJunk();
 				bool const hasSurplus = _state.count(slot) > _state.targetMinCount(slot);
 				bool const hasReachableDuplicate = _state.countReachable(slot) > 1;
-				bool const canBeFreelyGenerated = _stack.canBeFreelyGenerated(slot);
+				// Spill-aware: a spilled value can be MLOAD'd back, so it's a preferred shrink
+				// victim alongside literals and junk.
+				bool const canBeFreelyGenerated = _state.slotCanBeLoadedOrPushed(slot);
 				bool const isLit = slot.isLiteralValue();
 
 				if (isJunk && notInPosition)
