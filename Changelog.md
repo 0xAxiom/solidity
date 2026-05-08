@@ -3,6 +3,7 @@
 Language Features:
 
 Compiler Features:
+* Yul EVM Code Transform (via SSA CFG): Emit stack-to-memory spills when the stack would otherwise be too deep, matching the legacy pipeline's `StackLimitEvader` behaviour. Spill slots are reserved below the existing `memoryguard` boundary, which is bumped once per subobject after layout.
 
 Bugfixes:
 * NatSpec: Disallow `@return` tag in event documentation.

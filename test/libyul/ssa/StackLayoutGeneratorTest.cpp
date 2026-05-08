@@ -35,6 +35,8 @@
 
 #include <range/v3/view/split.hpp>
 
+#include <fmt/format.h>
+
 #ifdef ISOLTEST
 #include <boost/version.hpp>
 #if (BOOST_VERSION < 108800)
@@ -176,6 +178,19 @@ frontend::test::TestCase::TestResult StackLayoutGeneratorTest::run(std::ostream&
 				m_obtainedResult += exporter.exportFunction(cfg, false);
 			else
 				m_obtainedResult += exporter.exportBlocks(cfg.entry, false);
+			if (layout.spillSet.numSpilled() > 0)
+			{
+				m_obtainedResult += fmt::format("// Spilled[{}]: {{", index);
+				bool first = true;
+				for (InstId const id: layout.spillSet.spilledValues())
+				{
+					if (!first)
+						m_obtainedResult += ", ";
+					first = false;
+					m_obtainedResult += fmt::format("{}", id);
+				}
+				m_obtainedResult += "}\n";
+			}
 		}
 
 		m_obtainedResult += "}\n";
