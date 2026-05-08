@@ -86,7 +86,8 @@ std::size_t solidity::yul::ssa::findOptimalTargetSize
 	StackData const& _targetArgs,
 	StackSlotLiveness const& _targetLiveOut,
 	bool const _canIntroduceJunk,
-	bool const _hasFunctionReturnLabel
+	bool const _hasFunctionReturnLabel,
+	SpilledVariables const* const _baseSpillSet
 )
 {
 	std::size_t const minSize = _targetLiveOut.size() + _targetArgs.size() + (_hasFunctionReturnLabel ? 1 : 0);
@@ -108,7 +109,9 @@ std::size_t solidity::yul::ssa::findOptimalTargetSize
 	auto const evaluateCost = [&](std::size_t const _targetSize) -> std::size_t
 	{
 		StackShufflerResult result;
-		SpilledVariables spillSet;
+		// Seed from the caller's running spill set so cost estimates reflect what's already
+		// been decided to spill in earlier ops in the same block.
+		SpilledVariables spillSet = _baseSpillSet ? *_baseSpillSet : SpilledVariables{};
 		OpsCountingCallbacks callbacks;
 		do
 		{

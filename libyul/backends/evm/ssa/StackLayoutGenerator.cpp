@@ -228,6 +228,36 @@ void StackLayoutGenerator::visitBlock(SSACFG::BlockId const& _blockId)
 	StackType stack(currentStackData, {});
 	bool const junkCanBeAdded = m_junkAdmittingBlocksFinder->allowsAdditionOfJunk(_blockId);
 
+	// Retry helper: invoke the shuffler with the running spill set; on StackTooDeep, add the
+	// culprit to the layout's spill set and retry. Persists the discovered spills onto the
+	// SSACFGStackLayout so codegen can emit MSTORE/MLOAD for them.
+	auto shuffleDetectingSpills = [&](
+		StackType& _stack,
+		StackData const& _args,
+		StackSlotLiveness const& _liveOut,
+		std::size_t _targetSize)
+	{
+		while (true)
+		{
+			auto const result = StackShuffler<StackType::Callbacks>::shuffle(
+				_stack, _args, _liveOut, _targetSize, &m_resultLayout.spillSet
+			);
+			if (result.status == StackShufflerResult::Status::Admissible)
+				break;
+			yulAssert(result.status == StackShufflerResult::Status::StackTooDeep);
+			yulAssert(result.culprit.isValue() && !result.culprit.isLiteralValue());
+			// TODO: phi spilling — option (b) in spilling.md routes upsilons through MSTORE and
+			// phi reads through MLOAD. Until that lands, a phi culprit is a hard error rather
+			// than a silently-wrong codegen.
+			yulAssert(
+				!m_cfg.isPhi(result.culprit.value()),
+				"spilling phi values is not yet supported"
+			);
+			yulAssert(!m_resultLayout.spillSet.isSpilled(result.culprit.value()));
+			m_resultLayout.spillSet.spill(result.culprit.value());
+		}
+	};
+
 	auto const& operationsLiveOut = m_liveness.operationsLiveOut(_blockId);
 	blockLayout.operationIn.reserve(operationsLiveOut.size());
 	std::size_t operationIndex = 0;
@@ -263,15 +293,10 @@ void StackLayoutGenerator::visitBlock(SSACFG::BlockId const& _blockId)
 				requiredStackTop,
 				opLiveOutSlots,
 				junkCanBeAdded,
-				m_hasFunctionReturnLabel
+				m_hasFunctionReturnLabel,
+				&m_resultLayout.spillSet
 			);
-			auto const shuffleResult = StackShuffler<StackType::Callbacks>::shuffle(
-				stack,
-				requiredStackTop,
-				opLiveOutSlots,
-				targetSize
-			);
-			yulAssert(shuffleResult.status == StackShufflerResult::Status::Admissible);
+			shuffleDetectingSpills(stack, requiredStackTop, opLiveOutSlots, targetSize);
 		}
 
 		blockLayout.operationIn.push_back(currentStackData);
@@ -303,12 +328,10 @@ void StackLayoutGenerator::visitBlock(SSACFG::BlockId const& _blockId)
 						{condition},
 						blockLiveOutSlots,
 						false,
-						m_hasFunctionReturnLabel
+						m_hasFunctionReturnLabel,
+						&m_resultLayout.spillSet
 					);
-					auto const shuffleResult = StackShuffler<StackType::Callbacks>::shuffle(
-						stack, {condition}, blockLiveOutSlots, targetSize
-					);
-					yulAssert(shuffleResult.status == StackShufflerResult::Status::Admissible);
+					shuffleDetectingSpills(stack, {condition}, blockLiveOutSlots, targetSize);
 				}
 
 				yulAssert(!stack.empty() && stack.top().isValue() && stack.top().value() == _cJump.condition);

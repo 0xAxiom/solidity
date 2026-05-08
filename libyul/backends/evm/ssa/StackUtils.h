@@ -21,6 +21,7 @@
 #include <libyul/backends/evm/ssa/PhiInverse.h>
 #include <libyul/backends/evm/ssa/Stack.h>
 #include <libyul/backends/evm/ssa/StackSlotLiveness.h>
+#include <libyul/backends/evm/ssa/StackToMemorySpilling.h>
 
 #include <string>
 #include <vector>
@@ -68,7 +69,8 @@ std::size_t findOptimalTargetSize(
 	StackData const& _targetArgs,
 	StackSlotLiveness const& _targetLiveOut,
 	bool _canIntroduceJunk,
-	bool _hasFunctionReturnLabel
+	bool _hasFunctionReturnLabel,
+	SpilledVariables const* _baseSpillSet = nullptr
 );
 
 CallSites gatherCallSites(SSACFG const& _cfg);

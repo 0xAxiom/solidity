@@ -19,6 +19,7 @@
 #pragma once
 
 #include <libyul/backends/evm/ssa/Stack.h>
+#include <libyul/backends/evm/ssa/StackToMemorySpilling.h>
 
 #include <vector>
 
@@ -52,6 +53,10 @@ public:
 		yulAssert(_blockId.hasValue() && _blockId.value < m_blockLayouts.size());
 		return m_blockLayouts[_blockId.value];
 	}
+
+	/// Values that the layout decided to spill to memory. CFG-local: slot indices 0..numSpilled()-1
+	/// are rebased to subobject-global byte addresses at codegen time.
+	SpilledVariables spillSet;
 
 private:
 	std::vector<std::optional<BlockLayout>> m_blockLayouts;
