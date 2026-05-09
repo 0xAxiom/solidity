@@ -80,14 +80,14 @@ StackData solidity::yul::ssa::stackPreImage(SSACFG const& _cfg, StackData _stack
 	return _stack;
 }
 
-std::size_t solidity::yul::ssa::findOptimalTargetSize
+StackData solidity::yul::ssa::findOptimalTarget
 (
 	StackData const& _stackData,
 	StackData const& _targetArgs,
 	StackSlotLiveness const& _targetLiveOut,
 	bool const _canIntroduceJunk,
 	bool const _hasFunctionReturnLabel,
-	SpilledVariables const* const _baseSpillSet
+	SpilledVariables* const _spillSet
 )
 {
 	std::size_t const minSize = _targetLiveOut.size() + _targetArgs.size() + (_hasFunctionReturnLabel ? 1 : 0);
@@ -110,8 +110,9 @@ std::size_t solidity::yul::ssa::findOptimalTargetSize
 	{
 		StackShufflerResult result;
 		// Seed from the caller's running spill set so cost estimates reflect what's already
-		// been decided to spill in earlier ops in the same block.
-		SpilledVariables spillSet = _baseSpillSet ? *_baseSpillSet : SpilledVariables{};
+		// been decided to spill in earlier ops in the same block. Cost evaluation mutates
+		// only this local copy so size search doesn't speculatively commit spills.
+		SpilledVariables spillSet = _spillSet ? *_spillSet : SpilledVariables{};
 		OpsCountingCallbacks callbacks;
 		do
 		{
@@ -144,7 +145,7 @@ std::size_t solidity::yul::ssa::findOptimalTargetSize
 	};
 
 	std::size_t bestCost = evaluateCost(startSize);
-	auto result = startSize;
+	std::size_t bestSize = startSize;
 
 	// On non-reverting paths, only search downward from pivot to avoid growing the stack.
 	// On reverting paths, search in both directions since stack cleanup doesn't matter.
@@ -160,7 +161,7 @@ std::size_t solidity::yul::ssa::findOptimalTargetSize
 			if (cost <= bestCost)
 			{
 				bestCost = cost;
-				result = size;
+				bestSize = size;
 				consecutiveIncreases = 0;
 			}
 			else if (++consecutiveIncreases >= stopAfter)
@@ -177,14 +178,35 @@ std::size_t solidity::yul::ssa::findOptimalTargetSize
 			if (cost < bestCost)
 			{
 				bestCost = cost;
-				result = size;
+				bestSize = size;
 				consecutiveIncreases = 0;
 			}
 			else if (++consecutiveIncreases >= stopAfter)
 				break;
 		}
 	}
-	return result;
+
+	// Realize the chosen size on the caller's actual spill set so later mode-2 shuffles in
+	// the SLG and CodeTransform see the same concrete target StackData this routine costed.
+	StackData realized;
+	realized.reserve(bestSize);
+	while (true)
+	{
+		realized = _stackData;
+		Stack<> realizationStack(realized, {});
+		auto const result = StackShuffler<NoOpStackManipulationCallbacks>::shuffle(
+			realizationStack, _targetArgs, _targetLiveOut, bestSize, _spillSet
+		);
+		if (result.status == StackShufflerResult::Status::Admissible)
+			break;
+		yulAssert(result.status == StackShufflerResult::Status::StackTooDeep);
+		yulAssert(result.culprit.isValue() && !result.culprit.isLiteralValue());
+		yulAssert(_spillSet);
+		yulAssert(!_spillSet->isSpilled(result.culprit.value()));
+		_spillSet->spill(result.culprit.value());
+	}
+	yulAssert(realized.size() == bestSize);
+	return realized;
 }
 
 CallSites solidity::yul::ssa::gatherCallSites(SSACFG const& _cfg)
