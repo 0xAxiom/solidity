@@ -29,6 +29,11 @@
 
 #include <libsolutil/Numeric.h>
 
+#include <fmt/format.h>
+
+#include <cstdlib>
+#include <iostream>
+
 namespace solidity::yul
 {
 struct BuiltinContext;
@@ -62,8 +67,11 @@ struct AssemblyCallbacks
 			}
 			if (spilledVariables && spilledVariables->isSpilled(id))
 			{
-				assembly->appendConstant(spillBaseAddress + u256(32) * spilledVariables->slot(id));
+				u256 const addr = spillBaseAddress + u256(32) * spilledVariables->slot(id);
+				assembly->appendConstant(addr);
 				assembly->appendInstruction(evmasm::Instruction::MLOAD);
+				if (std::getenv("SOLC_LOG_SPILL"))
+					std::cerr << fmt::format("[spill] mload: cfg='{}' value={} addr={}\n", cfg->name, id, addr.str());
 				return;
 			}
 			yulAssert(false, fmt::format("Tried bringing up non-spilled non-const {}", id));
@@ -145,6 +153,12 @@ private:
 	void operator()(SSACFG::BlockId const& _currentBlock, SSACFG::BasicBlock::Terminated const& _terminated);
 
 	void prepareBlockExitStack(StackData const& _target, PhiInverse const& _phiInverse);
+
+	/// For each spilled phi in `_to`, emit `<materialize v_i>; PUSH addr; MSTORE` on the edge
+	/// `_from -> _to`. v_i is the upsilon input from `_from`; materialization picks DUP / PUSH
+	/// const / MLOAD depending on whether v_i lives on stack, is a literal, or is itself spilled.
+	/// Net EVM stack delta is zero, so the symbolic stack stays consistent.
+	void emitSpilledPhiMStores(SSACFG::BlockId _from, SSACFG::BlockId _to);
 
 	AbstractAssembly& m_assembly;
 	BuiltinContext& m_builtinContext;

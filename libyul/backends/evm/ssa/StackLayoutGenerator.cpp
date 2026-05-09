@@ -32,6 +32,11 @@
 #include <range/v3/to_container.hpp>
 
 #include <boost/container/flat_map.hpp>
+
+#include <fmt/format.h>
+
+#include <cstdlib>
+#include <iostream>
 #include <queue>
 
 using namespace solidity::yul::ssa;
@@ -228,9 +233,23 @@ void StackLayoutGenerator::visitBlock(SSACFG::BlockId const& _blockId)
 	StackType stack(currentStackData, {});
 	bool const junkCanBeAdded = m_junkAdmittingBlocksFinder->allowsAdditionOfJunk(_blockId);
 
+	// Logs each newly added spill (since _numSpilledBefore) under SOLC_LOG_SPILL.
+	auto logNewSpills = [&](std::size_t const _numSpilledBefore)
+	{
+		if (m_resultLayout.spillSet.numSpilled() == _numSpilledBefore || !std::getenv("SOLC_LOG_SPILL"))
+			return;
+		for (auto const value: m_resultLayout.spillSet.spilledValues())
+			if (m_resultLayout.spillSet.slot(value) >= _numSpilledBefore)
+				std::cerr << fmt::format(
+					"[spill] discovered: cfg='{}' block={} value={} (now {} in this CFG)\n",
+					m_cfg.name,
+					_blockId.value,
+					value,
+					m_resultLayout.spillSet.numSpilled()
+				);
+	};
+
 	// Resolve the optimal target StackData and persist any newly discovered spills.
-	// The phi-spill safeguard runs post-hoc on the spill-set delta: phi spilling is not yet
-	// supported (see spilling.md option (b)), so a phi culprit is a hard error.
 	auto resolveTarget = [&](
 		StackData const& _args,
 		StackSlotLiveness const& _liveOut,
@@ -246,13 +265,28 @@ void StackLayoutGenerator::visitBlock(SSACFG::BlockId const& _blockId)
 			m_hasFunctionReturnLabel,
 			&m_resultLayout.spillSet
 		);
-		if (m_resultLayout.spillSet.numSpilled() != numSpilledBefore)
-			for (auto const value: m_resultLayout.spillSet.spilledValues())
-				yulAssert(
-					!m_cfg.isPhi(value),
-					"spilling phi values is not yet supported"
-				);
+		logNewSpills(numSpilledBefore);
 		return resolved;
+	};
+
+	// Shuffle the symbolic stack to a fully-specified target with spill discovery on
+	// StackTooDeep. Used at exits where the target shape is fixed (no size search).
+	auto shuffleWithSpillDiscovery = [&](StackData const& _target)
+	{
+		std::size_t const numSpilledBefore = m_resultLayout.spillSet.numSpilled();
+		while (true)
+		{
+			auto const result = StackShuffler<StackType::Callbacks>::shuffle(
+				stack, _target, &m_resultLayout.spillSet
+			);
+			if (result.status == StackShufflerResult::Status::Admissible)
+				break;
+			yulAssert(result.status == StackShufflerResult::Status::StackTooDeep);
+			yulAssert(result.culprit.isValue() && !result.culprit.isLiteralValue());
+			yulAssert(!m_resultLayout.spillSet.isSpilled(result.culprit.value()));
+			m_resultLayout.spillSet.spill(result.culprit.value());
+		}
+		logNewSpills(numSpilledBefore);
 	};
 
 	auto const& operationsLiveOut = m_liveness.operationsLiveOut(_blockId);
@@ -331,8 +365,10 @@ void StackLayoutGenerator::visitBlock(SSACFG::BlockId const& _blockId)
 				// in case there are return values, let's bring the function return label to the top
 				StackData returnStack = _functionReturn.returnValues | ranges::views::transform([this](InstId const _id) { return StackSlot::makeValue(m_cfg, _id); }) | ranges::to<std::vector>;
 				returnStack.push_back(StackSlot::makeFunctionReturnLabel(m_graphID));
-				auto const shuffleResult = StackShuffler<StackType::Callbacks>::shuffle(stack, returnStack);
-				yulAssert(shuffleResult.status == StackShufflerResult::Status::Admissible);
+				// Spilling discovery may have added return values to the spill set during the
+				// per-operation shuffles above. Pass the spill set so the function-exit shuffler
+				// can MLOAD them back onto the stack for the JUMP-back protocol.
+				shuffleWithSpillDiscovery(returnStack);
 				blockLayout.exitIn = currentStackData;
 			},
 			[&](SSACFG::BasicBlock::Jump const& _jump) {
