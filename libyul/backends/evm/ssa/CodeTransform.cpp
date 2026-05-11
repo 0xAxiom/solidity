@@ -18,6 +18,7 @@
 
 #include <libyul/backends/evm/ssa/CodeTransform.h>
 
+#include <libyul/backends/evm/ssa/spill/Region.h>
 #include <libyul/backends/evm/ssa/StackLayoutGenerator.h>
 #include <libyul/backends/evm/ssa/StackShuffler.h>
 #include <libyul/backends/evm/ssa/StackUtils.h>
@@ -60,8 +61,10 @@ void CodeTransform::run
 		);
 	FunctionLabels const functionLabels = registerFunctionLabels(_assembly, _controlFlowGraphs);
 
-	// Pass 1: produce a stack layout for every CFG. Each layout's spillSet records the values
-	// the layout decided to spill to memory.
+	// Pass 1: produce a stack layout for every CFG. Each layout's spillAssignment records the
+	// values the layout decided to spill to memory (and the MSTOREs codegen will emit for them).
+	// spill::Assignment::add auto-cascades when a phi is the culprit, so there is no separate
+	// cascade pass.
 	std::vector<CallSites> callSitesPerCFG;
 	std::vector<SSACFGStackLayout> layouts;
 	callSitesPerCFG.reserve(_controlFlowGraphs.functionGraphs.size());
@@ -78,71 +81,12 @@ void CodeTransform::run
 		layouts.push_back(StackLayoutGenerator::generate(*liveness, callSitesPerCFG.back(), graphID));
 	}
 
-	// Phi-spill cascade: when a phi v_k is in the spill set, codegen emits `DUP v_i; PUSH addr;
-	// MSTORE` at each predecessor edge. The DUP fails when v_i sits at depth > 16 — a constraint
-	// the layout shuffler doesn't model. Defensively spill every non-literal upsilon input of a
-	// spilled phi (recursing through phi → phi chains). Literals stay un-spilled (push instead of
-	// MLOAD); function args inherit the same "logical-only" spill behavior as elsewhere in the
-	// pipeline (no MSTORE at function entry today — pre-existing).
-	for (std::size_t functionIndex = 0; functionIndex < _controlFlowGraphs.functionGraphs.size(); ++functionIndex)
-	{
-		SSACFG const& cfg = *_controlFlowGraphs.functionGraphs[functionIndex];
-		SpilledVariables& spillSet = layouts[functionIndex].spillSet;
-		std::vector<InstId> queue(spillSet.spilledValues().begin(), spillSet.spilledValues().end());
-		while (!queue.empty())
-		{
-			InstId const id = queue.back();
-			queue.pop_back();
-			if (!cfg.isPhi(id))
-				continue;
-			// Sweep all upsilons in the CFG targeting this phi.
-			for (SSACFG::BlockId blockId{0}; blockId.value < cfg.numBlocks(); ++blockId.value)
-				cfg.forEachUpsilon(cfg.block(blockId), [&](InstId const upsId, SSACFG::Inst const& upsInst) {
-					if (cfg.upsilonPhi(upsId) != id)
-						return;
-					InstId const preImage = upsInst.inputs.at(0);
-					if (cfg.isLiteral(preImage) || spillSet.isSpilled(preImage))
-						return;
-					spillSet.spill(preImage);
-					queue.push_back(preImage);
-					if (std::getenv("SOLC_LOG_SPILL"))
-						std::cerr << fmt::format(
-							"[spill] cascade: cfg='{}' phi={} preImage={} (now {} in this CFG)\n",
-							cfg.name, id, preImage, spillSet.numSpilled()
-						);
-				});
-		}
-	}
-
-	// Reserve spill region: capture the original memoryguard, accumulate per-CFG bases, bump
-	// `memoryGuard` once. Every existing `MemoryGuard` Inst already reads the bumped value via
-	// `*m_controlFlow.memoryGuard`; codegen uses `originalMemoryGuard` for spill addresses.
-	{
-		std::uint32_t cumulative = 0;
-		_controlFlowGraphs.spillBases.assign(layouts.size(), 0);
-		for (std::size_t i = 0; i < layouts.size(); ++i)
-		{
-			_controlFlowGraphs.spillBases[i] = cumulative;
-			cumulative += static_cast<std::uint32_t>(layouts[i].spillSet.numSpilled());
-		}
-		if (cumulative > 0)
-		{
-			yulAssert(
-				_controlFlowGraphs.memoryGuard.has_value(),
-				"Spilling requires a memoryguard boundary, but none is set for this subobject."
-			);
-			_controlFlowGraphs.originalMemoryGuard = _controlFlowGraphs.memoryGuard;
-			*_controlFlowGraphs.memoryGuard += u256(cumulative) * 32;
-			if (std::getenv("SOLC_LOG_SPILL"))
-				std::cerr << fmt::format(
-					"[spill] memoryguard bumped: {} -> {} ({} slots reserved across {} CFGs)\n",
-					_controlFlowGraphs.originalMemoryGuard->str(),
-					_controlFlowGraphs.memoryGuard->str(),
-					cumulative,
-					layouts.size()
-				);
-		}
-	}
+	// Reserve the per-subobject spill region: sums slots across all assignments, bumps
+	// `_controlFlowGraphs.memoryGuard` once (if any spilling is required), and records
+	// each CFG's base address. Every existing MemoryGuard Inst already reads the bumped
+	// value via `*m_controlFlow.memoryGuard`; codegen uses the per-CFG base address for
+	// the spill::Emitter it constructs.
+	spill::Region const spillRegion(_controlFlowGraphs, layouts);
 
 	// Pass 2: codegen using the laid-out stacks and the (possibly bumped) memoryguard.
 	for (std::size_t functionIndex = 0; functionIndex < _controlFlowGraphs.functionGraphs.size(); ++functionIndex)
@@ -157,7 +101,8 @@ void CodeTransform::run
 			callSitesPerCFG[functionIndex],
 			cfg,
 			layouts[functionIndex],
-			graphID
+			graphID,
+			spillRegion.baseAddressFor(graphID)
 		);
 		transform(cfg.entry);
 	}
@@ -203,7 +148,8 @@ CodeTransform::CodeTransform(
 	CallSites const& _callSites,
 	SSACFG const& _cfg,
 	SSACFGStackLayout const& _stackLayout,
-	ControlFlowGraphs::FunctionGraphID _graphID
+	ControlFlowGraphs::FunctionGraphID _graphID,
+	u256 _spillBaseAddress
 ):
 	m_assembly(_assembly),
 	m_builtinContext(_builtinContext),
@@ -221,15 +167,17 @@ CodeTransform::CodeTransform(
 			blockLabels.push_back(m_assembly.newLabelId());
 		return blockLabels;
 	}()),
+	m_spillEmitter(
+		_stackLayout.spillAssignment.numSpilled() > 0
+			? std::optional<spill::Emitter>(std::in_place, _stackLayout.spillAssignment, _spillBaseAddress, _cfg, _assembly)
+			: std::nullopt
+	),
 	m_assemblyCallbacks{
 		.cfg = &_cfg,
 		.assembly = &_assembly,
 		.callSites = &_callSites,
 		.returnLabels = &m_returnLabels,
-		.spilledVariables = _stackLayout.spillSet.numSpilled() > 0 ? &_stackLayout.spillSet : nullptr,
-		.spillBaseAddress = _stackLayout.spillSet.numSpilled() > 0
-			? *_controlFlow.originalMemoryGuard + u256(32) * _controlFlow.spillBases[_graphID]
-			: u256(0)
+		.spillEmitter = m_spillEmitter ? &*m_spillEmitter : nullptr,
 	},
 	m_stackData([&]
 	{
@@ -270,20 +218,38 @@ void CodeTransform::operator()(SSACFG::BlockId const _blockId)
 
 	auto const& block = m_cfg.block(_blockId);
 
+	// Iterate every Inst in the block in scheduled order, dispatching by kind.
+	// Phis and upsilons are visited so the emitter can fire spill MSTOREs at their positions
+	// (zero stack delta, so layout generation didn't have to model them). Both are no-ops when
+	// the emitter has no Points referencing them.
 	std::size_t operationIndex = 0;
-	m_cfg.forEachOperation(block, [&](InstId const instId, SSACFG::Inst const&) {
-		yulAssert(operationIndex < blockLayout->operationIn.size());
-		auto const& operationInLayout = blockLayout->operationIn[operationIndex];
-		(*this)(instId, operationInLayout);
-		++operationIndex;
-	});
+	for (InstId const instId: block.instructions)
+	{
+		SSACFG::Inst const& inst = m_cfg.inst(instId);
+		if (inst.isPhi())
+		{
+			if (m_spillEmitter)
+				m_spillEmitter->emitStoresAt(instId, m_stack.data());
+		}
+		else if (inst.isOperation())
+		{
+			yulAssert(operationIndex < blockLayout->operationIn.size());
+			(*this)(instId, blockLayout->operationIn[operationIndex]);
+			++operationIndex;
+		}
+		else if (inst.isUpsilon())
+		{
+			if (m_spillEmitter)
+				m_spillEmitter->emitStoresAt(instId, m_stack.data());
+		}
+	}
 	yulAssert(operationIndex == blockLayout->operationIn.size());
 
 	// Shuffle to the block's exit layout before dispatching the exit.
 	// This ensures the condition is on top for ConditionalJump, phi pre-images are
 	// in the right positions for jumps, and return values are accessible for FunctionReturn.
 	auto const shuffleResult = StackShuffler<AssemblyCallbacks>::shuffle(
-		m_stack, blockLayout->exitIn, m_assemblyCallbacks.spilledVariables
+		m_stack, blockLayout->exitIn, &m_stackLayout.spillAssignment
 	);
 	yulAssert(shuffleResult.status == StackShufflerResult::Status::Admissible);
 
@@ -311,7 +277,7 @@ void CodeTransform::operator()(InstId _instId, StackData const& _operationInputL
 	// prepare stack for operation
 	{
 		auto const shuffleResult = StackShuffler<AssemblyCallbacks>::shuffle(
-			m_stack, _operationInputLayout, m_assemblyCallbacks.spilledVariables
+			m_stack, _operationInputLayout, &m_stackLayout.spillAssignment
 		);
 		yulAssert(shuffleResult.status == StackShufflerResult::Status::Admissible);
 	}
@@ -413,33 +379,13 @@ void CodeTransform::operator()(InstId _instId, StackData const& _operationInputL
 	for (InstId const id: m_cfg.outputsOf(_instId))
 		m_stack.push<false>(StackSlot::makeValue(m_cfg, id));
 
-	// For each output the layout decided to spill, emit DUP+PUSH(addr)+MSTORE: write a copy to
-	// the reserved memory slot while leaving the original on stack (subsequent shuffles can pop
-	// it and bring it back via MLOAD when needed). Net stack delta per spilled output: +0.
-	if (m_assemblyCallbacks.spilledVariables)
-	{
-		std::size_t outputIndex = 0;
+	// For each output the layout decided to spill (own role) and for any cascade Points
+	// whose emitAt is this output (e.g. v_a as v_i of some spilled phi P), emit
+	// DUP+PUSH(addr)+MSTORE. The emitter looks up the output on the symbolic stack to compute
+	// dupDepth, so the order of outputsOf does not need to match top-of-stack.
+	if (m_spillEmitter)
 		for (InstId const outputId: m_cfg.outputsOf(_instId))
-		{
-			if (m_assemblyCallbacks.spilledVariables->isSpilled(outputId))
-			{
-				std::size_t const dupDepth = numOutputs - outputIndex;
-				yulAssert(dupDepth >= 1 && dupDepth <= 16, "Spilled output beyond DUP range.");
-				m_assembly.appendInstruction(evmasm::dupInstruction(static_cast<unsigned>(dupDepth)));
-				u256 const addr =
-					m_assemblyCallbacks.spillBaseAddress
-					+ u256(32) * m_assemblyCallbacks.spilledVariables->slot(outputId);
-				m_assembly.appendConstant(addr);
-				m_assembly.appendInstruction(evmasm::Instruction::MSTORE);
-				if (std::getenv("SOLC_LOG_SPILL"))
-					std::cerr << fmt::format(
-						"[spill] mstore: cfg='{}' value={} addr={}\n",
-						m_cfg.name, outputId, addr.str()
-					);
-			}
-			++outputIndex;
-		}
-	}
+			m_spillEmitter->emitStoresAt(outputId, m_stack.data());
 
 	yulAssert(m_stack.size() == baseHeight + numOutputs);
 	for (auto const& [stackEntry, output]: ranges::views::zip(
@@ -464,13 +410,6 @@ void CodeTransform::operator()(SSACFG::BlockId const& _currentBlock, SSACFG::Bas
 	yulAssert(static_cast<int>(m_stack.size()) == m_assembly.stackHeight());
 	// condition must be at the top of the stack
 	yulAssert(m_stack.top().isValue() && m_stack.top().value() == _conditionalJump.condition);
-	// Spilled phi MSTOREs for the nonZero edge are emitted here, BEFORE JUMPI: this is the only
-	// point on the nonZero path that this handler controls — bytes laid down between zero's
-	// subgraph and the nonZero block label are unreachable. Writing nonZero's spill slots
-	// unconditionally is safe: each phi has a unique slot and the zero path never reads it.
-	// Lookup uses the current symbolic stack (= predecessor's exitIn with condition on top), in
-	// which v_i for this edge is live (handlePhiFunctions on the proposal forces it to be).
-	emitSpilledPhiMStores(_currentBlock, _conditionalJump.nonZero);
 	// emit JUMPI to nonZero block
 	m_assembly.appendJumpToIf(m_blockLabels[_conditionalJump.nonZero.value]);
 	// update symbolic stack by popping the condition as it'll be consumed by JUMPI
@@ -481,9 +420,6 @@ void CodeTransform::operator()(SSACFG::BlockId const& _currentBlock, SSACFG::Bas
 		ScopedSaveAndRestore restoreStack(m_stackData, StackData(m_stackData));
 		yulAssert(m_stackLayout[_conditionalJump.zero]);
 
-		// MSTOREs for the zero edge: emitted before prepareBlockExitStack so the symbolic stack
-		// still names v_i (post-pop predecessor stack), not the renamed phi.
-		emitSpilledPhiMStores(_currentBlock, _conditionalJump.zero);
 		// transform stack to a state in which we can jump to the zero branch
 		prepareBlockExitStack(
 			m_stackLayout[_conditionalJump.zero]->stackIn,
@@ -499,7 +435,6 @@ void CodeTransform::operator()(SSACFG::BlockId const& _currentBlock, SSACFG::Bas
 		yulAssert(m_stackLayout[_conditionalJump.nonZero]);
 		m_assembly.setStackHeight(static_cast<int>(m_stack.size()));
 		// transform stack to a state in which we can jump to the nonZero branch
-		// (nonZero MSTOREs were already emitted pre-JUMPI; do not re-emit here)
 		prepareBlockExitStack(
 			m_stackLayout[_conditionalJump.nonZero]->stackIn,
 			PhiInverse(m_cfg, _currentBlock, _conditionalJump.nonZero)
@@ -514,8 +449,6 @@ void CodeTransform::operator()(SSACFG::BlockId const& _currentBlock, SSACFG::Bas
 {
 	yulAssert(static_cast<int>(m_stack.size()) == m_assembly.stackHeight());
 	yulAssert(m_stackLayout[_jump.target]);
-	// MSTOREs first: lookup names v_i directly (m_stackData hasn't been renamed to phi yet).
-	emitSpilledPhiMStores(_currentBlock, _jump.target);
 	prepareBlockExitStack(m_stackLayout[_jump.target]->stackIn, PhiInverse(m_cfg, _currentBlock, _jump.target));
 	assertLayoutCompatibility(m_stack.data(), m_stackLayout[_jump.target]->stackIn);
 	m_assembly.appendJumpTo(m_blockLabels[_jump.target.value]);
@@ -579,7 +512,7 @@ void CodeTransform::prepareBlockExitStack(StackData const& _target, PhiInverse c
 	// shuffle to target
 	{
 		auto const shuffleResult = StackShuffler<AssemblyCallbacks>::shuffle(
-			m_stack, pulledBackTarget, m_assemblyCallbacks.spilledVariables
+			m_stack, pulledBackTarget, &m_stackLayout.spillAssignment
 		);
 		yulAssert(shuffleResult.status == StackShufflerResult::Status::Admissible);
 	}
@@ -587,71 +520,4 @@ void CodeTransform::prepareBlockExitStack(StackData const& _target, PhiInverse c
 	assertLayoutCompatibility(m_stack.data(), pulledBackTarget);
 	// now we can simply set the target to the actual one which will take care of the application of phi functions
 	m_stackData = _target;
-}
-
-void CodeTransform::emitSpilledPhiMStores(SSACFG::BlockId const _from, SSACFG::BlockId const _to)
-{
-	SpilledVariables const* const sv = m_assemblyCallbacks.spilledVariables;
-	if (!sv || sv->numSpilled() == 0)
-		return;
-
-	PhiInverse const phiInverse(m_cfg, _from, _to);
-	if (phiInverse.noOp())
-		return;
-
-	auto const stackHeightBefore = m_assembly.stackHeight();
-	auto const spillBase = m_assemblyCallbacks.spillBaseAddress;
-	for (auto const& [phiId, preImageId]: phiInverse.data())
-	{
-		if (!sv->isSpilled(phiId))
-			continue;
-		yulAssert(m_cfg.isPhi(phiId));
-
-		// Materialize v_i (this edge's upsilon input) on top of the EVM stack: prefer pushing a
-		// literal directly; else find v_i on the symbolic stack and DUP; else MLOAD if v_i is
-		// itself spilled. The lookup-by-find works as long as the caller invokes us with a
-		// symbolic stack that still names v_i (i.e. before phi renaming via prepareBlockExitStack).
-		if (m_cfg.isLiteral(preImageId))
-		{
-			m_assembly.appendConstant(m_cfg.literalPayload(preImageId));
-		}
-		else
-		{
-			auto const preImageSlot = StackSlot::makeValue(m_cfg, preImageId);
-			auto const& data = m_stack.data();
-			// shallowest occurrence first → smallest dup depth
-			auto const rIt = std::find(data.rbegin(), data.rend(), preImageSlot);
-			if (rIt != data.rend())
-			{
-				std::size_t const offset = static_cast<std::size_t>(std::distance(rIt, data.rend())) - 1;
-				std::size_t const dupDepth = m_stack.size() - offset;
-				yulAssert(
-					dupDepth >= 1 && dupDepth <= 16,
-					fmt::format("spilled-phi DUP depth out of range: {} (stack size {}, offset {})", dupDepth, m_stack.size(), offset)
-				);
-				m_assembly.appendInstruction(evmasm::dupInstruction(static_cast<unsigned>(dupDepth)));
-			}
-			else
-			{
-				yulAssert(
-					sv->isSpilled(preImageId),
-					fmt::format("upsilon input {} for spilled phi {} is not on stack, literal, or spilled", preImageId, phiId)
-				);
-				u256 const srcAddr = spillBase + u256(32) * sv->slot(preImageId);
-				m_assembly.appendConstant(srcAddr);
-				m_assembly.appendInstruction(evmasm::Instruction::MLOAD);
-			}
-		}
-
-		u256 const dstAddr = spillBase + u256(32) * sv->slot(phiId);
-		m_assembly.appendConstant(dstAddr);
-		m_assembly.appendInstruction(evmasm::Instruction::MSTORE);
-		if (std::getenv("SOLC_LOG_SPILL"))
-			std::cerr << fmt::format(
-				"[spill] phi mstore: cfg='{}' edge {}->{} phi={} preImage={} addr={}\n",
-				m_cfg.name, _from.value, _to.value, phiId, preImageId, dstAddr.str()
-			);
-	}
-	// Net stack delta is zero per emit: +1 (DUP / PUSH lit / MLOAD) +1 (PUSH addr) -2 (MSTORE).
-	yulAssert(m_assembly.stackHeight() == stackHeightBefore);
 }

@@ -19,9 +19,10 @@
 #pragma once
 
 #include <libyul/backends/evm/ssa/PhiInverse.h>
+#include <libyul/backends/evm/ssa/spill/Emitter.h>
 #include <libyul/backends/evm/ssa/Stack.h>
 #include <libyul/backends/evm/ssa/StackLayout.h>
-#include <libyul/backends/evm/ssa/StackToMemorySpilling.h>
+#include <libyul/backends/evm/ssa/spill/Assignment.h>
 
 #include <libyul/backends/evm/AbstractAssembly.h>
 
@@ -33,6 +34,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 
 namespace solidity::yul
 {
@@ -65,13 +67,9 @@ struct AssemblyCallbacks
 				assembly->appendConstant(cfg->literalPayload(id));
 				return;
 			}
-			if (spilledVariables && spilledVariables->isSpilled(id))
+			if (spillEmitter && spillEmitter->isSpilled(id))
 			{
-				u256 const addr = spillBaseAddress + u256(32) * spilledVariables->slot(id);
-				assembly->appendConstant(addr);
-				assembly->appendInstruction(evmasm::Instruction::MLOAD);
-				if (std::getenv("SOLC_LOG_SPILL"))
-					std::cerr << fmt::format("[spill] mload: cfg='{}' value={} addr={}\n", cfg->name, id, addr.str());
+				spillEmitter->emitLoad(id);
 				return;
 			}
 			yulAssert(false, fmt::format("Tried bringing up non-spilled non-const {}", id));
@@ -107,12 +105,8 @@ struct AssemblyCallbacks
 	AbstractAssembly* assembly{};
 	CallSites const* callSites{};
 	std::map<InstId, AbstractAssembly::LabelID> const* returnLabels{};
-	/// Spill set decided at layout time. nullptr when this CFG has no spilling.
-	SpilledVariables const* spilledVariables{};
-	/// Absolute byte address of the first spill slot for this CFG (i.e. the slot at index 0).
-	/// Equal to `*controlFlowGraphs.originalMemoryGuard + 32 * spillBases[graphID]`.
-	/// Slot `s` lives at `spillBaseAddress + 32 * s`. Zero when this CFG has no spilling.
-	u256 spillBaseAddress{};
+	/// Emitter for spilled-value MSTOREs and MLOADs. nullptr when this CFG has no spilling.
+	spill::Emitter const* spillEmitter{};
 };
 static_assert(StackManipulationCallbackConcept<AssemblyCallbacks>);
 
@@ -142,7 +136,8 @@ private:
 		CallSites const& _callSites,
 		SSACFG const& _cfg,
 		SSACFGStackLayout const& _stackLayout,
-		ControlFlowGraphs::FunctionGraphID _graphID);
+		ControlFlowGraphs::FunctionGraphID _graphID,
+		u256 _spillBaseAddress);
 
 	void operator()(SSACFG::BlockId _blockId);
 	void operator()(InstId _instId, StackData const& _operationInputLayout);
@@ -153,12 +148,6 @@ private:
 	void operator()(SSACFG::BlockId const& _currentBlock, SSACFG::BasicBlock::Terminated const& _terminated);
 
 	void prepareBlockExitStack(StackData const& _target, PhiInverse const& _phiInverse);
-
-	/// For each spilled phi in `_to`, emit `<materialize v_i>; PUSH addr; MSTORE` on the edge
-	/// `_from -> _to`. v_i is the upsilon input from `_from`; materialization picks DUP / PUSH
-	/// const / MLOAD depending on whether v_i lives on stack, is a literal, or is itself spilled.
-	/// Net EVM stack delta is zero, so the symbolic stack stays consistent.
-	void emitSpilledPhiMStores(SSACFG::BlockId _from, SSACFG::BlockId _to);
 
 	AbstractAssembly& m_assembly;
 	BuiltinContext& m_builtinContext;
@@ -171,6 +160,8 @@ private:
 
 	std::vector<std::uint8_t> m_blockIsTransformed;
 	std::vector<AbstractAssembly::LabelID> m_blockLabels;
+	/// Constructed only when this CFG has any spilled values; otherwise nullopt.
+	std::optional<spill::Emitter> m_spillEmitter;
 	AssemblyCallbacks m_assemblyCallbacks;
 	StackData m_stackData;
 	Stack<AssemblyCallbacks> m_stack;

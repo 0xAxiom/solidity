@@ -21,7 +21,7 @@
 #include <libyul/backends/evm/ssa/PhiInverse.h>
 #include <libyul/backends/evm/ssa/Stack.h>
 #include <libyul/backends/evm/ssa/StackSlotLiveness.h>
-#include <libyul/backends/evm/ssa/StackToMemorySpilling.h>
+#include <libyul/backends/evm/ssa/spill/Assignment.h>
 
 #include <string>
 #include <vector>
@@ -67,14 +67,15 @@ StackData stackPreImage(SSACFG const& _cfg, StackData _stack, PhiInverse const& 
 /// Searches for the cheapest target stack size for shuffling _stackData towards
 /// (_targetArgs on top, _targetLiveOut anywhere in the tail), then realizes that size and
 /// returns the resolved post-shuffle StackData. Newly discovered StackTooDeep spills are
-/// persisted into _spillSet (which must be non-null when spilling is permitted).
+/// persisted into _spillAssignment (which is required so cost speculation can copy it with the
+/// embedded cfg pointer needed for cascade).
 StackData findOptimalTarget(
 	StackData const& _stackData,
 	StackData const& _targetArgs,
 	StackSlotLiveness const& _targetLiveOut,
 	bool _canIntroduceJunk,
 	bool _hasFunctionReturnLabel,
-	SpilledVariables* _spillSet = nullptr
+	spill::Assignment& _spillAssignment
 );
 
 CallSites gatherCallSites(SSACFG const& _cfg);

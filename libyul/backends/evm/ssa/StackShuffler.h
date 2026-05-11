@@ -19,7 +19,7 @@
 #pragma once
 
 #include <libyul/backends/evm/ssa/StackSlotLiveness.h>
-#include <libyul/backends/evm/ssa/StackToMemorySpilling.h>
+#include <libyul/backends/evm/ssa/spill/Assignment.h>
 #include <libyul/backends/evm/ssa/Stack.h>
 
 #include <boost/container/flat_map.hpp>
@@ -38,14 +38,14 @@ namespace solidity::yul::ssa
 namespace detail
 {
 
-inline bool slotIsSpilled(StackSlot const& _slot, SpilledVariables const* const _spilledVariables)
+inline bool slotIsSpilled(StackSlot const& _slot, spill::Assignment const* const _spillAssignment)
 {
-	return _spilledVariables && _slot.isValue() && _spilledVariables->isSpilled(_slot.value());
+	return _spillAssignment && _slot.isValue() && _spillAssignment->isSpilled(_slot.value());
 }
 
-inline bool slotCanBeLoadedOrPushed(StackSlot const& _slot, SpilledVariables const* const _spilledVariables)
+inline bool slotCanBeLoadedOrPushed(StackSlot const& _slot, spill::Assignment const* const _spillAssignment)
 {
-	return Stack<>::canBeFreelyGenerated(_slot) || slotIsSpilled(_slot, _spilledVariables);
+	return Stack<>::canBeFreelyGenerated(_slot) || slotIsSpilled(_slot, _spillAssignment);
 }
 
 /// Contains information about the shuffling target, aggregates over args and live out to
@@ -56,12 +56,12 @@ struct Target
 		StackData const& _args,
 		StackSlotLiveness const& _liveOut,
 		std::size_t _targetSize,
-		SpilledVariables const* _spilledVariables = nullptr
+		spill::Assignment const* _spillAssignment = nullptr
 	);
 
 	StackData const& args;
 	StackSlotLiveness const& liveOut;
-	SpilledVariables const* const spilledVariables;
+	spill::Assignment const* const spillAssignment;
 	std::size_t const size;
 	std::size_t const tailSize;
 	boost::container::flat_map<StackSlot, size_t> minCount;
@@ -70,7 +70,7 @@ struct Target
 class State
 {
 public:
-	State(StackData const& _stackData, Target const& _target, SpilledVariables const* const _spilledVariables, std::size_t _reachableStackDepth);
+	State(StackData const& _stackData, Target const& _target, spill::Assignment const* const _spillAssignment, std::size_t _reachableStackDepth);
 
 	std::size_t size() const;
 	/// How many of `_slot` do we have on stack
@@ -148,18 +148,18 @@ public:
 
 	bool slotCanBeLoadedOrPushed(StackSlot const& _slot) const
 	{
-		return detail::slotCanBeLoadedOrPushed(_slot, m_spilledVariables);
+		return detail::slotCanBeLoadedOrPushed(_slot, m_spillAssignment);
 	}
 
 	bool slotIsSpilled(StackSlot const& _slot) const
 	{
-		return detail::slotIsSpilled(_slot, m_spilledVariables);
+		return detail::slotIsSpilled(_slot, m_spillAssignment);
 	}
 
 private:
 	StackData const& m_stackData;
 	Target const& m_target;
-	SpilledVariables const* const m_spilledVariables;
+	spill::Assignment const* const m_spillAssignment;
 	std::size_t const m_reachableStackDepth;
 	boost::container::flat_map<StackSlot, size_t> m_histogramTail;
 	boost::container::flat_map<StackSlot, size_t> m_histogramArgs;
@@ -186,31 +186,31 @@ public:
 		StackData const& _args,
 		StackSlotLiveness const& _liveOut,
 		std::size_t _targetStackSize,
-		SpilledVariables const* const _spilledVariables = nullptr
+		spill::Assignment const* const _spillAssignment = nullptr
 	)
 	{
-		detail::Target const target(_args, _liveOut, _targetStackSize, _spilledVariables);
+		detail::Target const target(_args, _liveOut, _targetStackSize, _spillAssignment);
 		// If the caller has wired up a spill set, the shuffler can reduce the effective liveOut
 		// size by spilling; otherwise the liveOut must fit into the target up front.
-		if (!_spilledVariables)
+		if (!_spillAssignment)
 			yulAssert(_liveOut.size() <= target.size, "not enough tail space");
 		{
 			// check that all required values are on stack
-			detail::State const state(_stack.data(), target, _spilledVariables, ReachableStackDepth);
+			detail::State const state(_stack.data(), target, _spillAssignment, ReachableStackDepth);
 			for (auto const& liveSlot: _liveOut | ranges::views::keys)
 				yulAssert(
 					!_stack.canBeFreelyGenerated(liveSlot) &&
-					(ranges::contains(_stack.data(), liveSlot) || detail::slotIsSpilled(liveSlot, _spilledVariables))
+					(ranges::contains(_stack.data(), liveSlot) || detail::slotIsSpilled(liveSlot, _spillAssignment))
 				);
 			for (auto const& arg: _args)
-				yulAssert(detail::slotCanBeLoadedOrPushed(arg, _spilledVariables) || ranges::contains(_stack.data(), arg));
+				yulAssert(detail::slotCanBeLoadedOrPushed(arg, _spillAssignment) || ranges::contains(_stack.data(), arg));
 		}
 
 		static std::size_t constexpr maxIterations = 1000;
 		std::size_t i = 0;
 		while (true)
 		{
-			detail::State const state(_stack.data(), target, _spilledVariables, ReachableStackDepth);
+			detail::State const state(_stack.data(), target, _spillAssignment, ReachableStackDepth);
 			auto result = shuffleStep(_stack, state);
 			if (result.status == StackShufflerResult::Status::Admissible)
 			{
@@ -233,10 +233,10 @@ public:
 	[[nodiscard]] static StackShufflerResult shuffle(
 		Stack<Callback>& _stack,
 		StackData const& _target,
-		SpilledVariables const* const _spilledVariables = nullptr
+		spill::Assignment const* const _spillAssignment = nullptr
 	)
 	{
-		return shuffle(_stack, _target, {}, _target.size(), _spilledVariables);
+		return shuffle(_stack, _target, {}, _target.size(), _spillAssignment);
 	}
 
 private:

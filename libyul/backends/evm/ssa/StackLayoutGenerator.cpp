@@ -108,7 +108,7 @@ StackLayoutGenerator::StackLayoutGenerator(
 	m_hasFunctionReturnLabel(!_liveness.cfg().isMainGraph() && _liveness.cfg().canContinue),
 	m_junkAdmittingBlocksFinder(std::make_unique<JunkAdmittingBlocksFinder>(_liveness.cfg(), _liveness.topologicalSort())),
 	m_inputStackProposalsPerBlock(m_cfg.numBlocks()),
-	m_resultLayout(m_cfg.numBlocks())
+	m_resultLayout(m_cfg, m_cfg.numBlocks())
 {
 	// traverse the cfg layer-wise using Kahn's algorithm:
 	// if a block is visited, the predecessors of that block have already their exit layouts defined
@@ -236,16 +236,16 @@ void StackLayoutGenerator::visitBlock(SSACFG::BlockId const& _blockId)
 	// Logs each newly added spill (since _numSpilledBefore) under SOLC_LOG_SPILL.
 	auto logNewSpills = [&](std::size_t const _numSpilledBefore)
 	{
-		if (m_resultLayout.spillSet.numSpilled() == _numSpilledBefore || !std::getenv("SOLC_LOG_SPILL"))
+		if (m_resultLayout.spillAssignment.numSpilled() == _numSpilledBefore || !std::getenv("SOLC_LOG_SPILL"))
 			return;
-		for (auto const value: m_resultLayout.spillSet.spilledValues())
-			if (m_resultLayout.spillSet.slot(value) >= _numSpilledBefore)
+		for (auto const value: m_resultLayout.spillAssignment.spilledValues())
+			if (m_resultLayout.spillAssignment.slot(value) >= _numSpilledBefore)
 				std::cerr << fmt::format(
 					"[spill] discovered: cfg='{}' block={} value={} (now {} in this CFG)\n",
 					m_cfg.name,
 					_blockId.value,
 					value,
-					m_resultLayout.spillSet.numSpilled()
+					m_resultLayout.spillAssignment.numSpilled()
 				);
 	};
 
@@ -256,14 +256,14 @@ void StackLayoutGenerator::visitBlock(SSACFG::BlockId const& _blockId)
 		bool const _allowJunk
 	) -> StackData
 	{
-		std::size_t const numSpilledBefore = m_resultLayout.spillSet.numSpilled();
+		std::size_t const numSpilledBefore = m_resultLayout.spillAssignment.numSpilled();
 		StackData resolved = findOptimalTarget(
 			stack.data(),
 			_args,
 			_liveOut,
 			_allowJunk,
 			m_hasFunctionReturnLabel,
-			&m_resultLayout.spillSet
+			m_resultLayout.spillAssignment
 		);
 		logNewSpills(numSpilledBefore);
 		return resolved;
@@ -273,18 +273,18 @@ void StackLayoutGenerator::visitBlock(SSACFG::BlockId const& _blockId)
 	// StackTooDeep. Used at exits where the target shape is fixed (no size search).
 	auto shuffleWithSpillDiscovery = [&](StackData const& _target)
 	{
-		std::size_t const numSpilledBefore = m_resultLayout.spillSet.numSpilled();
+		std::size_t const numSpilledBefore = m_resultLayout.spillAssignment.numSpilled();
 		while (true)
 		{
 			auto const result = StackShuffler<StackType::Callbacks>::shuffle(
-				stack, _target, &m_resultLayout.spillSet
+				stack, _target, &m_resultLayout.spillAssignment
 			);
 			if (result.status == StackShufflerResult::Status::Admissible)
 				break;
 			yulAssert(result.status == StackShufflerResult::Status::StackTooDeep);
 			yulAssert(result.culprit.isValue() && !result.culprit.isLiteralValue());
-			yulAssert(!m_resultLayout.spillSet.isSpilled(result.culprit.value()));
-			m_resultLayout.spillSet.spill(result.culprit.value());
+			yulAssert(!m_resultLayout.spillAssignment.isSpilled(result.culprit.value()));
+			m_resultLayout.spillAssignment.add(result.culprit.value());
 		}
 		logNewSpills(numSpilledBefore);
 	};

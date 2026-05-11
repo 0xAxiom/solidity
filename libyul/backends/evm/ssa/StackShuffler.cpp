@@ -28,27 +28,27 @@ Target::Target(
 	StackData const& _args,
 	StackSlotLiveness const& _liveOut,
 	std::size_t const _targetSize,
-	SpilledVariables const* _spilledVariables
+	spill::Assignment const* _spillAssignment
 ):
 	args(_args),
 	liveOut(_liveOut),
-	spilledVariables(_spilledVariables),
+	spillAssignment(_spillAssignment),
 	size(_targetSize),
 	tailSize(_targetSize - _args.size())
 {
 	minCount.reserve(_args.size() + _liveOut.size());
 	for (auto const& arg: _args)
-		if (!arg.isJunk() && !slotIsSpilled(arg, _spilledVariables))
+		if (!arg.isJunk() && !slotIsSpilled(arg, _spillAssignment))
 			++minCount[arg];
 	for (auto const& liveSlot: _liveOut | ranges::views::keys)
-		if (!slotIsSpilled(liveSlot, _spilledVariables))
+		if (!slotIsSpilled(liveSlot, _spillAssignment))
 			++minCount[liveSlot];
 }
 
-State::State(StackData const& _stackData, Target const& _target, SpilledVariables const* const _spilledVariables, std::size_t const _reachableStackDepth):
+State::State(StackData const& _stackData, Target const& _target, spill::Assignment const* const _spillAssignment, std::size_t const _reachableStackDepth):
 	m_stackData(_stackData),
 	m_target(_target),
-	m_spilledVariables(_spilledVariables),
+	m_spillAssignment(_spillAssignment),
 	m_reachableStackDepth(_reachableStackDepth)
 {
 	m_histogram.reserve(_stackData.size());

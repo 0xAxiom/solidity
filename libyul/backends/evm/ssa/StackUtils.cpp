@@ -87,7 +87,7 @@ StackData solidity::yul::ssa::findOptimalTarget
 	StackSlotLiveness const& _targetLiveOut,
 	bool const _canIntroduceJunk,
 	bool const _hasFunctionReturnLabel,
-	SpilledVariables* const _spillSet
+	spill::Assignment& _spillAssignment
 )
 {
 	std::size_t const minSize = _targetLiveOut.size() + _targetArgs.size() + (_hasFunctionReturnLabel ? 1 : 0);
@@ -109,16 +109,16 @@ StackData solidity::yul::ssa::findOptimalTarget
 	auto const evaluateCost = [&](std::size_t const _targetSize) -> std::size_t
 	{
 		StackShufflerResult result;
-		// Seed from the caller's running spill set so cost estimates reflect what's already
+		// Seed from the caller's running spill assignment so cost estimates reflect what's already
 		// been decided to spill in earlier ops in the same block. Cost evaluation mutates
 		// only this local copy so size search doesn't speculatively commit spills.
-		SpilledVariables spillSet = _spillSet ? *_spillSet : SpilledVariables{};
+		spill::Assignment spillAssignment = _spillAssignment;
 		OpsCountingCallbacks callbacks;
 		do
 		{
 			data = _stackData;
 			Stack<OpsCountingCallbacks> countOpsStack(data, {});
-			result = StackShuffler<OpsCountingCallbacks>::shuffle(countOpsStack, _targetArgs, _targetLiveOut, _targetSize, &spillSet);
+			result = StackShuffler<OpsCountingCallbacks>::shuffle(countOpsStack, _targetArgs, _targetLiveOut, _targetSize, &spillAssignment);
 			callbacks = countOpsStack.callbacks();
 			switch (result.status)
 			{
@@ -129,8 +129,8 @@ StackData solidity::yul::ssa::findOptimalTarget
 			case StackShufflerResult::Status::StackTooDeep:
 			{
 				yulAssert(result.culprit.isValue() && !result.culprit.isLiteralValue());
-				yulAssert(!spillSet.isSpilled(result.culprit.value()));
-				spillSet.spill(result.culprit.value());
+				yulAssert(!spillAssignment.isSpilled(result.culprit.value()));
+				spillAssignment.add(result.culprit.value());
 				break;
 			}
 			case StackShufflerResult::Status::MaxIterationsReached:
@@ -140,7 +140,7 @@ StackData solidity::yul::ssa::findOptimalTarget
 		while (result.status == StackShufflerResult::Status::StackTooDeep);
 		yulAssert(data.size() == _targetSize);
 		yulAssert(result.status == StackShufflerResult::Status::Admissible);
-		std::size_t const cost = callbacks.numOps + 1000 * spillSet.numSpilled();
+		std::size_t const cost = callbacks.numOps + 1000 * spillAssignment.numSpilled();
 		return cost;
 	};
 
@@ -186,7 +186,7 @@ StackData solidity::yul::ssa::findOptimalTarget
 		}
 	}
 
-	// Realize the chosen size on the caller's actual spill set so later mode-2 shuffles in
+	// Realize the chosen size on the caller's actual spill assignment so later mode-2 shuffles in
 	// the SLG and CodeTransform see the same concrete target StackData this routine costed.
 	StackData realized;
 	realized.reserve(bestSize);
@@ -195,15 +195,14 @@ StackData solidity::yul::ssa::findOptimalTarget
 		realized = _stackData;
 		Stack<> realizationStack(realized, {});
 		auto const result = StackShuffler<NoOpStackManipulationCallbacks>::shuffle(
-			realizationStack, _targetArgs, _targetLiveOut, bestSize, _spillSet
+			realizationStack, _targetArgs, _targetLiveOut, bestSize, &_spillAssignment
 		);
 		if (result.status == StackShufflerResult::Status::Admissible)
 			break;
 		yulAssert(result.status == StackShufflerResult::Status::StackTooDeep);
 		yulAssert(result.culprit.isValue() && !result.culprit.isLiteralValue());
-		yulAssert(_spillSet);
-		yulAssert(!_spillSet->isSpilled(result.culprit.value()));
-		_spillSet->spill(result.culprit.value());
+		yulAssert(!_spillAssignment.isSpilled(result.culprit.value()));
+		_spillAssignment.add(result.culprit.value());
 	}
 	yulAssert(realized.size() == bestSize);
 	return realized;

@@ -19,7 +19,7 @@
 #pragma once
 
 #include <libyul/backends/evm/ssa/Stack.h>
-#include <libyul/backends/evm/ssa/StackToMemorySpilling.h>
+#include <libyul/backends/evm/ssa/spill/Assignment.h>
 
 #include <vector>
 
@@ -40,7 +40,10 @@ struct BlockLayout
 class SSACFGStackLayout
 {
 public:
-	SSACFGStackLayout(std::size_t const _numBlocks): m_blockLayouts(_numBlocks) {}
+	SSACFGStackLayout(SSACFG const& _cfg, std::size_t const _numBlocks):
+		spillAssignment(_cfg),
+		m_blockLayouts(_numBlocks)
+	{}
 
 	std::optional<BlockLayout>& operator[](SSACFG::BlockId const& _blockId)
 	{
@@ -54,9 +57,10 @@ public:
 		return m_blockLayouts[_blockId.value];
 	}
 
-	/// Values that the layout decided to spill to memory. CFG-local: slot indices 0..numSpilled()-1
-	/// are rebased to subobject-global byte addresses at codegen time.
-	SpilledVariables spillSet;
+	/// Producers spilled to memory and the MSTOREs that fire for each.
+	/// CFG-local: slot indices 0..numSpilled()-1 are rebased to subobject-global
+	/// byte addresses at codegen time.
+	spill::Assignment spillAssignment;
 
 private:
 	std::vector<std::optional<BlockLayout>> m_blockLayouts;
