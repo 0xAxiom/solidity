@@ -178,11 +178,11 @@ frontend::test::TestCase::TestResult StackLayoutGeneratorTest::run(std::ostream&
 				m_obtainedResult += exporter.exportFunction(cfg, false);
 			else
 				m_obtainedResult += exporter.exportBlocks(cfg.entry, false);
-			if (layout.spillSet.numSpilled() > 0)
+			if (layout.spillAssignment.numSpilled() > 0)
 			{
 				m_obtainedResult += fmt::format("// Spilled[{}]: {{", index);
 				bool first = true;
-				for (InstId const id: layout.spillSet.spilledValues())
+				for (InstId const id: layout.spillAssignment.spilledValues())
 				{
 					if (!first)
 						m_obtainedResult += ", ";
