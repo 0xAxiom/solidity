@@ -75,7 +75,8 @@ StackData findOptimalTarget(
 	StackSlotLiveness const& _targetLiveOut,
 	bool _canIntroduceJunk,
 	bool _hasFunctionReturnLabel,
-	spill::Assignment& _spillAssignment
+	spill::Assignment& _spillAssignment,
+	bool _spillingAllowed
 );
 
 CallSites gatherCallSites(SSACFG const& _cfg);

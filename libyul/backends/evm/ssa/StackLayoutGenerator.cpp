@@ -90,22 +90,25 @@ void declareJunk(StackType& _stack, LivenessAnalysis::LivenessData const& _live)
 SSACFGStackLayout StackLayoutGenerator::generate(
 	LivenessAnalysis const& _liveness,
 	CallSites const& _callSites,
-	ControlFlowGraphs::FunctionGraphID const _graphID
+	ControlFlowGraphs::FunctionGraphID const _graphID,
+	bool const _spillingAllowed
 )
 {
-	return StackLayoutGenerator(_liveness, _callSites, _graphID).m_resultLayout;
+	return StackLayoutGenerator(_liveness, _callSites, _graphID, _spillingAllowed).m_resultLayout;
 }
 
 StackLayoutGenerator::StackLayoutGenerator(
 	LivenessAnalysis const& _liveness,
 	CallSites const& _callSites,
-	ControlFlowGraphs::FunctionGraphID const _graphID
+	ControlFlowGraphs::FunctionGraphID const _graphID,
+	bool const _spillingAllowed
 ):
 	m_cfg(_liveness.cfg()),
 	m_liveness(_liveness),
 	m_callSites(_callSites),
 	m_graphID(_graphID),
 	m_hasFunctionReturnLabel(!_liveness.cfg().isMainGraph() && _liveness.cfg().canContinue),
+	m_spillingAllowed(_spillingAllowed),
 	m_junkAdmittingBlocksFinder(std::make_unique<JunkAdmittingBlocksFinder>(_liveness.cfg(), _liveness.topologicalSort())),
 	m_inputStackProposalsPerBlock(m_cfg.numBlocks()),
 	m_resultLayout(m_cfg, m_cfg.numBlocks())
@@ -263,7 +266,8 @@ void StackLayoutGenerator::visitBlock(SSACFG::BlockId const& _blockId)
 			_liveOut,
 			_allowJunk,
 			m_hasFunctionReturnLabel,
-			m_resultLayout.spillAssignment
+			m_resultLayout.spillAssignment,
+			m_spillingAllowed
 		);
 		logNewSpills(numSpilledBefore);
 		return resolved;
@@ -284,6 +288,10 @@ void StackLayoutGenerator::visitBlock(SSACFG::BlockId const& _blockId)
 			yulAssert(result.status == StackShufflerResult::Status::StackTooDeep);
 			yulAssert(result.culprit.isValue() && !result.culprit.isLiteralValue());
 			yulAssert(!m_resultLayout.spillAssignment.isSpilled(result.culprit.value()));
+			yulAssert(
+				m_spillingAllowed,
+				"Stack too deep, but spilling is disabled because the function is part of a recursive call chain."
+			);
 			m_resultLayout.spillAssignment.add(result.culprit.value());
 		}
 		logNewSpills(numSpilledBefore);

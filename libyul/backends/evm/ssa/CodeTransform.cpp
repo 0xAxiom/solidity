@@ -18,6 +18,7 @@
 
 #include <libyul/backends/evm/ssa/CodeTransform.h>
 
+#include <libyul/backends/evm/ssa/CallGraph.h>
 #include <libyul/backends/evm/ssa/spill/Region.h>
 #include <libyul/backends/evm/ssa/StackLayoutGenerator.h>
 #include <libyul/backends/evm/ssa/StackShuffler.h>
@@ -61,6 +62,13 @@ void CodeTransform::run
 		);
 	FunctionLabels const functionLabels = registerFunctionLabels(_assembly, _controlFlowGraphs);
 
+	// Spilling is only safe for functions that are not part of a recursive call chain:
+	// each subobject reserves a single memory region for spill slots, so a recursive
+	// activation would clobber its caller's slot. Functions in a recursive chain must
+	// resolve any stack-too-deep without spilling; if the layout would require it,
+	// generation fails loudly at the spill site.
+	CallGraph const callGraph(_controlFlowGraphs);
+
 	// Pass 1: produce a stack layout for every CFG. Each layout's spillAssignment records the
 	// values the layout decided to spill to memory (and the MSTOREs codegen will emit for them).
 	// spill::Assignment::add auto-cascades when a phi is the culprit, so there is no separate
@@ -78,7 +86,8 @@ void CodeTransform::run
 		yulAssert(liveness);
 		auto const graphID = static_cast<ControlFlowGraphs::FunctionGraphID>(functionIndex);
 		callSitesPerCFG.push_back(gatherCallSites(cfg));
-		layouts.push_back(StackLayoutGenerator::generate(*liveness, callSitesPerCFG.back(), graphID));
+		bool const spillingAllowed = !callGraph.isRecursive(graphID);
+		layouts.push_back(StackLayoutGenerator::generate(*liveness, callSitesPerCFG.back(), graphID, spillingAllowed));
 	}
 
 	// Reserve the per-subobject spill region: sums slots across all assignments, bumps

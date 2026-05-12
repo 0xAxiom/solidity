@@ -87,7 +87,8 @@ StackData solidity::yul::ssa::findOptimalTarget
 	StackSlotLiveness const& _targetLiveOut,
 	bool const _canIntroduceJunk,
 	bool const _hasFunctionReturnLabel,
-	spill::Assignment& _spillAssignment
+	spill::Assignment& _spillAssignment,
+	bool const _spillingAllowed
 )
 {
 	std::size_t const minSize = _targetLiveOut.size() + _targetArgs.size() + (_hasFunctionReturnLabel ? 1 : 0);
@@ -202,6 +203,10 @@ StackData solidity::yul::ssa::findOptimalTarget
 		yulAssert(result.status == StackShufflerResult::Status::StackTooDeep);
 		yulAssert(result.culprit.isValue() && !result.culprit.isLiteralValue());
 		yulAssert(!_spillAssignment.isSpilled(result.culprit.value()));
+		yulAssert(
+			_spillingAllowed,
+			"Stack too deep, but spilling is disabled because the function is part of a recursive call chain."
+		);
 		_spillAssignment.add(result.culprit.value());
 	}
 	yulAssert(realized.size() == bestSize);
