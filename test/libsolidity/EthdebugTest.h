@@ -18,7 +18,7 @@
 
 #pragma once
 
-#include <test/libsolidity/StandardJSONTest.h>
+#include <test/libsolidity/JSONExpectationTest.h>
 
 #include <libsolidity/interface/DebugSettings.h>
 
@@ -42,7 +42,7 @@ namespace solidity::frontend::test
 ///   - Per contract: `Contract.creation`, `Contract.runtime`, `Contract.contract`.
 ///   - Source-qualified per contract (when needed to disambiguate same-named
 ///     contracts in different sources): `source.sol:Contract.creation`, etc.
-class EthdebugTest: public StandardJSONTest
+class EthdebugTest: public JSONExpectationTest
 {
 public:
 	static std::unique_ptr<TestCase> create(Config const& _config)

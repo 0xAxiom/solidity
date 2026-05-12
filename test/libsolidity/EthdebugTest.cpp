@@ -33,7 +33,7 @@ using namespace solidity::frontend::test;
 using namespace solidity::langutil;
 
 EthdebugTest::EthdebugTest(std::string const& _filename):
-	StandardJSONTest(_filename)
+	JSONExpectationTest(_filename)
 {
 	m_optimise = m_reader.boolSetting("optimize", false);
 	m_optimiseYul = m_reader.boolSetting("optimize-yul", false);

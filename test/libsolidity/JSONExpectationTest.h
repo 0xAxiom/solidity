@@ -36,30 +36,34 @@ namespace solidity::frontend::test
 /// Base class for isoltest test cases that drive a Solidity compilation and assert
 /// against a JSON output.
 ///
-/// Expectations
-/// ---------------
-/// Single-line:
-///     // path: expected
-///     // path | filter: expected
+/// Each expectation has the form:
+///     // path [| filter]: expected
 ///
-/// Multi-line (for whole objects/arrays):
-///     // path:
+/// `expected` is a literal value or a JSON literal. When the JSON spans multiple
+/// lines, the path ends with `:` and the JSON continues on subsequent `// ` lines.
+///
+/// Example:
+///     // C.instructions[0].offset: 0
+///     // C.instructions | length: 3
+///     // C.instructions | keys: ["context", "mnemonic", "offset"]
+///     // C.compilation:
 ///     // {
-///     //     "expected": "json spread across multiple lines"
+///     //     "compiler": {"name": "solc", "version": "<VERSION>"},
+///     //     "settings": {"optimizer": {"enabled": false}}
 ///     // }
 ///
 /// Filters (applied to the resolved value before comparison):
-///   - `| length`  — array/object/string size as a number
-///   - `| type`    — JSON type name ("object", "array", "number", …)
-///   - `| keys`    — list of keys (object only)
+///   - `| length` — array/object/string size as a number
+///   - `| type`   — JSON type name ("object", "array", "number", …)
+///   - `| keys`   — list of keys (object only); always lexicographically sorted
 ///
-/// Placeholders:
-///   - `<VERSION>` (default) at a leaf matches any string. Subclasses may extend
-///     the recognized set via `placeholders()`.
-class StandardJSONTest: public AnalysisFramework, public EVMVersionRestrictedTestCase
+/// Placeholders at string leaves match any string. Subclasses extend the
+/// recognized set via `placeholders()`. The placeholder name is descriptive
+/// only — content is not validated beyond JSON type.
+class JSONExpectationTest: public AnalysisFramework, public EVMVersionRestrictedTestCase
 {
 public:
-	StandardJSONTest(std::string const& _filename);
+	JSONExpectationTest(std::string const& _filename);
 
 	TestResult run(std::ostream& _stream, std::string const& _linePrefix = "", bool _formatted = false) override;
 	void printSource(std::ostream& _stream, std::string const& _linePrefix = "", bool _formatted = false) const override;
