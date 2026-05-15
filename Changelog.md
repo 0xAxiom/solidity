@@ -3,6 +3,7 @@
 Language Features:
 
 Compiler Features:
+* General: Remove support for the experimental EOF (EVM Object Format) backend.
 
 Bugfixes:
 * NatSpec: Disallow `@return` tag in event documentation.
