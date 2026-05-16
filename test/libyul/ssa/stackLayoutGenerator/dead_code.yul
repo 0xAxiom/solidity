@@ -34,7 +34,7 @@
 // IN: [JUNK]\l\
 // \l\
 // [JUNK]\l\
-// __revert_zero_zero\l\
+// __revert_01\l\
 // [JUNK]\l\
 // \l\
 // OUT: [JUNK]\l\
@@ -58,7 +58,7 @@
 // IN: [JUNK, JUNK]\l\
 // \l\
 // [JUNK, JUNK]\l\
-// __revert_zero_zero\l\
+// __revert_01\l\
 // [JUNK, JUNK]\l\
 // \l\
 // OUT: [JUNK, JUNK]\l\
@@ -76,9 +76,9 @@
 // "];
 // Block0_5Exit [label="MainExit"];
 // Block0_5 -> Block0_5Exit;
-// FunctionEntry___revert_zero_zero_0 [label="function __revert_zero_zero:
-//  __revert_zero_zero()"];
-// FunctionEntry___revert_zero_zero_0 -> Block1_0;
+// FunctionEntry___revert_01_0 [label="function __revert_01:
+//  __revert_01()"];
+// FunctionEntry___revert_01_0 -> Block1_0;
 // Block1_0 [label="\
 // IN: []\l\
 // \l\
