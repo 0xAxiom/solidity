@@ -443,6 +443,47 @@ void ConstantEvaluator::endVisit(TupleExpression const& _tuple)
 
 void ConstantEvaluator::endVisit(FunctionCall const& _functionCall)
 {
+	auto const* elementaryTypeNameExpression = dynamic_cast<ElementaryTypeNameExpression const*>(&_functionCall.expression());
+	if (elementaryTypeNameExpression)
+	{
+		// Type checking might not have been performed yet. This is the same that is done in that step.
+		auto const* expressionTypeType = TypeProvider::typeType(TypeProvider::fromElementaryTypeName(
+			elementaryTypeNameExpression->type().typeName(),
+			elementaryTypeNameExpression->type().stateMutability()
+		));
+		solAssert(expressionTypeType);
+		solAssert(expressionTypeType->actualType());
+
+		// For now, only integer conversion supported: uint256
+		auto const* integerResultType = dynamic_cast<IntegerType const*>(expressionTypeType->actualType());
+		if (!integerResultType || integerResultType != TypeProvider::uint256())
+			return;
+
+		if (_functionCall.arguments().size() != 1 || !_functionCall.names().empty())
+			return;
+
+		TypedValue valueToConvert = evaluate(*_functionCall.arguments().front());
+		if (!valueToConvert.type || !valueToConvert.type->isExplicitlyConvertibleTo(*integerResultType))
+			return;
+
+		if (
+			valueToConvert.type->category() == Type::Category::Integer ||
+			valueToConvert.type->category() == Type::Category::RationalNumber
+		)
+		{
+			solAssert(std::holds_alternative<rational>(valueToConvert.value));
+			auto rationalValue = std::get<rational>(valueToConvert.value);
+			solAssert(rationalValue.denominator() == 1);
+
+			u256 convertedValue = rationalValue >= rational(0) ?
+				convertedValue = u256(rationalValue.numerator()) :
+				convertedValue = s2u(s256(rationalValue.numerator()));
+
+			m_values[&_functionCall] = TypedValue{integerResultType, rational(convertedValue)};
+		}
+		return;
+	}
+
 	auto const* builtinFunction = dynamic_cast<MagicVariableDeclaration const*>(ASTNode::referencedDeclaration(_functionCall.expression()));
 	if (!builtinFunction)
 		return;
